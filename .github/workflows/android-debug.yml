@@ -1,5 +1,9 @@
-name: Build Android Debug APK
+name: Build Android APK and AAB
 
+# Starts by itself when taskitator-source.zip is replaced on main, or by hand with "Run workflow".
+# APK: install it on your own phone. AAB: upload it to Google Play.
+# The AAB is offered for download only when these repository secrets exist:
+#   UPLOAD_KEYSTORE_B64, UPLOAD_KEYSTORE_PASSWORD, UPLOAD_KEY_ALIAS
 on:
   push:
     branches: [main]
@@ -7,25 +11,31 @@ on:
       - taskitator-source.zip
       - .github/workflows/android-debug.yml
   workflow_dispatch:
+    inputs:
+      version_name:
+        description: Version shown to users (for example 1.0.0)
+        required: true
+        default: '1.0.0'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Test and assemble debug APK
+    name: Test and build APK + AAB
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
+    env:
+      VERSION_NAME: ${{ inputs.version_name || '1.0.0' }}
+      HAS_KEY: ${{ secrets.UPLOAD_KEYSTORE_B64 != '' && secrets.UPLOAD_KEYSTORE_PASSWORD != '' && secrets.UPLOAD_KEY_ALIAS != '' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check source archive exists
+      - name: Check version and source archive
         run: |
-          if [ ! -f taskitator-source.zip ]; then
-            echo "::error::Upload the Android source ZIP as taskitator-source.zip at the repository root, then rerun this workflow."
-            exit 1
-          fi
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The version must look like 1.0.0"; exit 1; }
+          test -f taskitator-source.zip || { echo "::error::Upload the Android source ZIP as taskitator-source.zip at the repository root, then rerun this workflow."; exit 1; }
 
       - name: Unpack Android source
         run: |
@@ -43,8 +53,6 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          # Override the action's obsolete default: "tools platform-tools".
-          # Command-line tools are installed by the action itself.
           packages: 'platform-tools'
 
       - name: Install Android API 36
@@ -57,19 +65,57 @@ jobs:
         with:
           gradle-version: '9.8.2'
 
-      - name: Run unit tests and build debug APK
+      # ---------- APK for your phone ----------
+      - name: Run unit tests and build the APK
         working-directory: android-source
-        run: gradle --no-daemon testDebugUnitTest assembleDebug --stacktrace
+        run: gradle --no-daemon testDebugUnitTest assembleDebug "-PappVersionCode=$GITHUB_RUN_NUMBER" "-PappVersionName=$VERSION_NAME" --stacktrace
 
-      - name: Verify APK exists
-        run: |
-          test -s android-source/app/build/outputs/apk/debug/app-debug.apk || { echo "::error::Build did not produce app-debug.apk."; exit 1; }
-          sha256sum android-source/app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Upload installable debug APK
+      - name: Upload the APK
         uses: actions/upload-artifact@v4
         with:
           name: taskitator-debug-apk
           path: android-source/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+
+      # ---------- AAB for Google Play ----------
+      - name: Restore the upload key
+        if: env.HAS_KEY == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_B64 }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/upload.p12"
+          test -s "$RUNNER_TEMP/upload.p12"
+
+      # Without the key this still compiles the release version, so its errors show up early.
+      # The version code is the run number, so every run is higher than the last upload.
+      - name: Build the AAB
+        working-directory: android-source
+        env:
+          UPLOAD_KEYSTORE_FILE: ${{ env.HAS_KEY == 'true' && format('{0}/upload.p12', runner.temp) || '' }}
+          UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.UPLOAD_KEYSTORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+        run: gradle --no-daemon :app:bundleRelease "-PappVersionCode=$GITHUB_RUN_NUMBER" "-PappVersionName=$VERSION_NAME" --stacktrace
+
+      - name: Remove the upload key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.p12"
+
+      - name: Check that the AAB is signed
+        if: env.HAS_KEY == 'true'
+        run: |
+          jarsigner -verify android-source/app/build/outputs/bundle/release/app-release.aab > verify.txt
+          grep -q 'jar verified' verify.txt || { cat verify.txt; echo "::error::The AAB is not signed."; exit 1; }
+
+      - name: Upload the AAB
+        if: env.HAS_KEY == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskitator-play-release
+          path: android-source/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Explain a missing AAB
+        if: env.HAS_KEY != 'true'
+        run: echo "::notice::The release version compiled, but there is no AAB to download because the three UPLOAD_ secrets are not set yet (guide step 2)."
